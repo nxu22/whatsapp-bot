@@ -40,9 +40,11 @@ When escalating, say something like:
 - Always stay within the policies described above"""
 
 
-async def ask_claude(user_message: str) -> str:
+async def ask_claude(history: list) -> str:
     """
-    Send the user's message to Claude and return the AI reply.
+    Send the full conversation history to Claude and return the AI reply.
+
+    history: list of {"role": "user"/"assistant", "content": "..."} dicts
     """
     try:
         # Initialize client here so it always reads the latest env variables
@@ -52,9 +54,7 @@ async def ask_claude(user_message: str) -> str:
             model="claude-haiku-4-5-20251001",
             max_tokens=300,
             system=SYSTEM_PROMPT,
-            messages=[
-                {"role": "user", "content": user_message}
-            ]
+            messages=history
         )
 
         return response.content[0].text

@@ -6,8 +6,26 @@ from app.whatsapp import send_message
 
 router = APIRouter()
 
+# In-memory conversation store — key: phone number, value: message history list
+# Cleared on server restart (fine for demo purposes)
+conversations: dict = {}
 
-# ── GET /webhook ── Meta 验证你的服务器（只在第一次配置时调用）──────────────
+# Maximum number of messages to keep per user (sliding window)
+MAX_HISTORY = 20
+
+# Deduplication: track message IDs we have already processed
+# Meta can deliver the same webhook twice on network issues
+processed_ids: set = set()
+
+# Human handoff: phone numbers that have been escalated to a human agent
+# Once in this set, Claude is bypassed for that user
+handoff_users: set = set()
+
+# The phrase Aria uses when escalating — we detect this to trigger handoff
+ESCALATION_PHRASE = "connect you with one of our team members"
+
+
+# ── GET /webhook ── Meta verification (called once during setup) ──────────────
 @router.get("/webhook")
 async def verify_webhook(request: Request):
     mode      = request.query_params.get("hub.mode")
@@ -24,54 +42,86 @@ async def verify_webhook(request: Request):
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
-# ── POST /webhook ── 每次用户发消息时 Meta 都会调用这里 ──────────────────────
+# ── POST /webhook ── Called by Meta on every incoming message ─────────────────
 @router.post("/webhook")
 async def receive_message(request: Request):
     """
-    接收 Meta 推送过来的消息。
-    重要：无论发生什么，都要返回 200 OK。
-    如果你返回非 200，Meta 会不断重试，导致消息被重复处理。
+    Receives Meta webhook events.
+    Always returns 200 OK — returning anything else causes Meta to keep retrying.
     """
     body = await request.json()
 
-    # 第一层过滤：确认这是 WhatsApp 消息，不是其他类型的通知
     if body.get("object") != "whatsapp_business_account":
         return {"status": "ignored"}
 
-    # 一层一层往里挖，拿到消息数组
-    # 用 .get() + 默认值 [] 是为了防止某层不存在时报错（防御性编程）
     try:
         entry   = body["entry"][0]
         changes = entry["changes"][0]
         value   = changes["value"]
 
-        # 有时 Meta 发来的是"状态更新"（已送达、已读），不是用户消息
-        # 这种情况下 "messages" 字段不存在，直接忽略
+        # Status updates (delivered, read) have no "messages" key — ignore them
         if "messages" not in value:
             return {"status": "ok"}
 
         message = value["messages"][0]
 
-        # 只处理文字消息，忽略图片/语音/贴纸等
+        # Only handle text messages for now
         if message.get("type") != "text":
             return {"status": "ok"}
 
-        # 提取关键信息
-        sender_phone = message["from"]               # 用户的手机号
-        message_text = message["text"]["body"]       # 用户发的文字
+        message_id   = message["id"]
+        sender_phone = message["from"]
+        message_text = message["text"]["body"]
+
+        # ── Deduplication ─────────────────────────────────────────────────────
+        # Skip messages we have already processed
+        if message_id in processed_ids:
+            print(f"Duplicate message {message_id} — skipping")
+            return {"status": "ok"}
+        processed_ids.add(message_id)
 
         print(f"Message from {sender_phone}: {message_text}")
 
-        # 把消息发给 Claude，拿到 AI 回复
-        reply = await ask_claude(message_text)
+        # ── Human handoff ─────────────────────────────────────────────────────
+        # If this user has been escalated, bypass Claude entirely
+        if sender_phone in handoff_users:
+            print(f"{sender_phone} is in handoff — bypassing Claude")
+            await send_message(
+                to=sender_phone,
+                text="Our team has been notified and will be in touch with you shortly. "
+                     "Thank you for your patience! 🙏"
+            )
+            return {"status": "ok"}
+
+        # ── Normal flow: Claude handles the message ───────────────────────────
+        history = conversations.get(sender_phone, [])
+        history.append({"role": "user", "content": message_text})
+
+        reply = await ask_claude(history)
         print(f"Claude reply: {reply}")
 
-        # 把 Claude 的回复发回给用户的 WhatsApp
+        history.append({"role": "assistant", "content": reply})
+
+        # Sliding window: keep only the last MAX_HISTORY messages
+        if len(history) > MAX_HISTORY:
+            history = history[-MAX_HISTORY:]
+
+        # Guard: Anthropic API requires history to start with a "user" message
+        while history and history[0]["role"] != "user":
+            history = history[1:]
+
+        conversations[sender_phone] = history
+
+        # ── Escalation detection ──────────────────────────────────────────────
+        # If Aria decided to escalate, flag this user for human handoff
+        if ESCALATION_PHRASE in reply:
+            handoff_users.add(sender_phone)
+            print(f"{sender_phone} escalated to human agent")
+
         await send_message(to=sender_phone, text=reply)
 
         return {"status": "ok"}
 
     except (KeyError, IndexError) as e:
-        # 解析失败时打印错误，但仍然返回 200，避免 Meta 重试
         print(f"Failed to parse message: {e}")
         return {"status": "ok"}
