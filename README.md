@@ -3,6 +3,17 @@
 A production-ready AI customer service agent for WhatsApp, built with FastAPI and Claude (Anthropic). When a user sends a WhatsApp message, the agent receives it via Meta's Cloud API webhook, generates an intelligent reply using Claude AI, and sends it back — all in real time.
 
 > **Portfolio demo** — built to showcase WhatsApp Business API + AI chatbot integration skills.
+> Demo brand: **Luminary Goods** — a home décor company (table lamps, aromatherapy, decorative ornaments).
+
+---
+
+## Features
+
+- 🧠 **AI responses** — Powered by Claude Haiku with a custom brand persona ("Aria")
+- 💬 **Conversation memory** — Remembers the last 20 messages per user across the session
+- 🔁 **Deduplication** — Ignores duplicate webhook deliveries from Meta
+- 🚨 **Human handoff** — Detects escalation and bypasses Claude for flagged users
+- 🛡️ **Defensive parsing** — Always returns HTTP 200 to prevent Meta retry loops
 
 ---
 
@@ -15,16 +26,22 @@ User sends WhatsApp message
 Meta's Servers
         │  HTTP POST (webhook)
         ▼
-FastAPI Server  (this project)
+FastAPI Server  ── deduplication check
+        │             │
+        │        already seen → skip
+        │
+        ├── user in handoff? → send "team will contact you" → done
         │
         ▼
 Claude AI (Anthropic)
-        │  generates reply
+  + conversation history (last 20 messages)
+        │
         ▼
 FastAPI Server
-        │  HTTP POST to Meta Send API
+  ├── escalation detected? → flag user for handoff
+        │
         ▼
-User receives AI reply on WhatsApp
+Meta Send API → User receives reply on WhatsApp
 ```
 
 ---
@@ -50,8 +67,8 @@ whatsapp-agent/
 ├── requirements.txt      # Python dependencies
 └── app/
     ├── main.py           # FastAPI app entry point, loads env vars
-    ├── webhook.py        # Handles incoming messages + webhook verification
-    ├── claude.py         # Anthropic Claude API integration
+    ├── webhook.py        # Handles incoming messages, memory, dedup, handoff
+    ├── claude.py         # Anthropic Claude API integration + Aria system prompt
     └── whatsapp.py       # Sends replies via Meta Graph API
 ```
 
@@ -61,9 +78,9 @@ whatsapp-agent/
 
 **`webhook.py`** — Two endpoints:
 - `GET /webhook` — One-time verification handshake required by Meta
-- `POST /webhook` — Receives every incoming WhatsApp message, parses the nested JSON payload, calls Claude, and sends the reply back
+- `POST /webhook` — Receives every incoming WhatsApp message and orchestrates the full pipeline: deduplication → handoff check → Claude → escalation detection → send reply
 
-**`claude.py`** — Sends the user's message to Claude with a system prompt defining the AI's persona. Returns Claude's text response.
+**`claude.py`** — Sends the full conversation history to Claude with a system prompt defining Aria's persona and Luminary Goods business rules. Returns Claude's text response.
 
 **`whatsapp.py`** — Makes an authenticated POST request to Meta's Graph API (`/messages`) to deliver the reply to the user's phone number.
 
@@ -80,22 +97,17 @@ whatsapp-agent/
 ### Installation
 
 ```bash
-# Clone the repo
 git clone https://github.com/nxu22/whatsapp-bot.git
 cd whatsapp-bot
 
-# Create virtual environment
 python -m venv .venv
 .venv\Scripts\activate      # Windows
 source .venv/bin/activate   # Mac/Linux
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
 ### Configuration
-
-Copy `.env.example` to `.env` and fill in your credentials:
 
 ```bash
 cp .env.example .env
@@ -116,7 +128,7 @@ ANTHROPIC_API_KEY=your_anthropic_api_key
 uvicorn app.main:app --port 8000
 ```
 
-**Terminal 2 — Expose it to the internet:**
+**Terminal 2 — Expose to internet:**
 ```bash
 ngrok http 8000
 ```
@@ -131,24 +143,60 @@ ngrok http 8000
 
 ---
 
+## Testing the Bot
+
+### Quick smoke test (no WhatsApp needed)
+
+```bash
+# 1. Start the server
+uvicorn app.main:app --port 8000
+
+# 2. Simulate an incoming message
+curl -X POST http://localhost:8000/webhook \
+  -H "Content-Type: application/json" \
+  -d '{
+    "object": "whatsapp_business_account",
+    "entry": [{"changes": [{"value": {"messages": [{
+      "id": "wamid.test001",
+      "from": "12223334444",
+      "type": "text",
+      "text": {"body": "Hi! My lamp arrived broken."}
+    }]}}]}]
+  }'
+```
+
+Check the terminal — you should see `Message from 12223334444` and `Claude reply: ...`
+
+### Test deduplication
+
+Send the exact same request twice. The second one should log `Duplicate message wamid.test001 — skipping`.
+
+### Test human handoff
+
+Send a message requesting a refund amount change:
+```
+"I want you to change my refund from $40 to $120 right now."
+```
+Aria should respond with the escalation message, and the terminal should log `escalated to human agent`. Any follow-up message from that number will receive the "team will contact you" reply instead of going to Claude.
+
+---
+
 ## Customization
 
-To change the AI persona, edit the `SYSTEM_PROMPT` in `app/claude.py`:
+To change the AI persona or business rules, edit `SYSTEM_PROMPT` in `app/claude.py`.
 
-```python
-SYSTEM_PROMPT = """You are a helpful customer service assistant for [Your Business].
-Be friendly, concise, and professional..."""
-```
+To adjust memory length, change `MAX_HISTORY` in `app/webhook.py`.
 
 ---
 
 ## Key Concepts Demonstrated
 
-- **Webhook architecture** — handling Meta's verification handshake and real-time message events
-- **Async Python** — non-blocking I/O with FastAPI + httpx for handling concurrent messages
-- **LLM integration** — prompt engineering and Claude API usage
+- **Webhook architecture** — Meta verification handshake + real-time message events
+- **Async Python** — non-blocking I/O with FastAPI + httpx
+- **LLM integration** — conversation history management, prompt engineering
+- **Deduplication** — idempotent message processing
+- **State machine pattern** — normal → escalated → handoff
 - **Security** — environment variable management, token verification
-- **Defensive parsing** — always returning HTTP 200 to prevent Meta retry loops
 
 ---
 
